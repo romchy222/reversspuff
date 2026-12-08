@@ -7,17 +7,31 @@
 #include <cstring>
 #include <algorithm>
 
-// SMBIOS spoofer: patches type 0 (BIOS), type 1 (System), type 2 (Baseboard),
-// type 4 (Processor) strings in the remote process's SMBIOS raw table.
+// SMBIOS spoofer.
 //
-// Sources observed in SaturnFree loader-direct.log:
-//   [FW] EnumSystemFirmwareTables sig=0x41435049 ('IPCA')   -> ACPI tables
-//   [FW] GetSystemFirmwareTable sig='IPCA' id=0x...          -> ACPI (SSDT/DMAR/...)
-//   [SMB] type=4 socket='LGA1151' cpuMfr='Intel(R) Corporation'
-//   [SMB] type=1 ... serial='To Be Filled By O.E.M.'
+// The target process (sarurn.exe) gets its SMBIOS raw table from
+// GetSystemFirmwareTable('RSMB', 0) and keeps it on the heap. We locate that
+// buffer inside the target's address space and patch the string-set (ASCII
+// strings) of structures type 0/1/2 in place. Because the buffer is a snapshot
+// owned by the target, patching the string bytes there changes what the target
+// reads when it parses SMBIOS.
 //
-// Saturn stage2 also reads SMBIOS via 'RSMB' provider (GetSystemFirmwareTable
-// sig='RSMB' id=0). We patch the raw SMBIOS table in the target's memory.
+// Design rules (why this version, not the previous one):
+//   * Patch by structure type + format offset (index into the string-set),
+//     never by searching for a substring like "To Be Filled By O.E.M." — that
+//     collapsed System serial / Asset tag / Baseboard serial onto one value.
+//   * Never change the length of a string-set. The table is fixed at the
+//     target's buffer size, so we write exactly as many bytes as the original
+//     string had: pad with spaces, truncate longer values.
+//   * SMBIOS structures:
+//       type 0 (BIOS):      offset 0x04=Manufacturer, 0x05=Version, 0x06=ReleaseDate, 0x07=SerialNumber
+//       type 1 (System):    offset 0x04=Manufacturer, 0x05=ProductName, 0x06=Version,
+//                           0x07=SerialNumber, 0x18=SKU, 0x19=Family
+//                           (asset tag is 0x08 in length>=0x09, reads of "AssetTag" at 0x08)
+//       type 2 (Baseboard): offset 0x07=SerialNumber, 0x08=AssetTag
+//                           (board serial is at 0x07, board manufacturer at 0x04)
+//   * Each format string field is a 1-based index into the structure's
+//     string-set; index 0 means "no string" and we leave it alone.
 
 namespace polaria {
 
@@ -27,140 +41,299 @@ namespace {
 struct SmBiosHeader { uint8_t type, length; uint16_t handle; };
 #pragma pack(pop)
 
-// scan a byte range of the remote process for the SMBIOS anchor and validate
-bool ScanRangeForSmbios(const RemoteProcess& proc, uint64_t base, uint64_t size,
-                        uint64_t& tableAddr, uint32_t& tableLen) {
-    const uint8_t anchor[4] = { '_', 'S', 'M', '_' };
-    std::vector<uint8_t> chunk(0x10000);
-    for (uint64_t off = 0; off < size; off += chunk.size()) {
-        size_t want = static_cast<size_t>(std::min<uint64_t>(chunk.size(), size - off));
-        size_t got = 0;
-        if (!proc.ReadRaw(base + off, chunk.data(), want, got)) {
-            // partial page / unreadable — skip this chunk, keep going
-            if (got < 4) continue;
+// Sanity bounds for any single structure / its string-set.
+constexpr uint32_t kMaxStructLen   = 0x400;   // real SMBIOS structures are < 256
+constexpr uint32_t kMaxStringBytes = 0x2000;  // string-set cap per structure
+constexpr uint32_t kMaxTableLen    = 0x10000; // whole SMBIOS table cap
+constexpr uint32_t kMinType0Len    = 0x12;    // SMBIOS 2.0 type 0
+constexpr uint32_t kMaxType0Len    = 0x40;
+
+// Walk one SMBIOS table inside the target's address space.
+// Table layout (RawSMBIOSData):
+//   0x00 BYTE Used20CallingMethod
+//   0x01 BYTE MajorVersion
+//   0x02 BYTE MinorVersion
+//   0x03 BYTE DmiRevision
+//   0x04 DWORD Length             <- little-endian length of the SMBIOSTableData
+//   0x08 BYTE SMBIOSTableData[]
+//
+// We only trust the layout when:
+//   - length is in [0x40, 0x10000)
+//   - the first structure is type 0 with a plausible length (0x12..0x40)
+//   - the walk reaches type 127 and saw a type 1 along the way
+// This is structural detection, no '_SM_' anchor (that lives in the ROM, not
+// in the process buffer).
+
+struct SmbiosTable {
+    uint64_t addr;        // address of SMBIOSTableData[] in target
+    uint32_t len;         // walked length of SMBIOSTableData[]
+};
+
+// Read [addr, addr+n) from the target and verify the read was complete.
+bool ReadFromTarget(const RemoteProcess& proc, uint64_t addr, void* buf, size_t n) {
+    size_t got = 0;
+    return proc.ReadRaw(addr, buf, n, got) && got == n;
+}
+
+bool WriteFromTarget(const RemoteProcess& proc, uint64_t addr, void* buf, size_t n) {
+    size_t wrote = 0;
+    return proc.WriteRaw(addr, buf, n, wrote) && wrote == n;
+}
+
+// Parse one header at target address p. Fills header and advances p past the
+// structure's string-set. Returns false on any structural problem.
+bool WalkOne(const RemoteProcess& proc, uint64_t& p, SmBiosHeader& h) {
+    if (!proc.Read(p, h)) return false;
+    if (h.length < 4 || h.length > kMaxStructLen) return false;
+    p += h.length;
+    // strings: ASCII, zero-terminated each, set ends with an extra zero
+    uint32_t read = 0;
+    while (read < kMaxStringBytes) {
+        uint8_t b = 0;
+        if (!proc.Read(p, b)) return false;
+        if (b == 0) {
+            uint8_t b2 = 0;
+            if (!proc.Read(p + 1, b2)) return false;
+            if (b2 == 0) { p += 2; return true; }
         }
-        if (got < 4) continue;
-        for (size_t i = 0; i + 4 <= got; i++) {
-            if (memcmp(chunk.data() + i, anchor, 4) != 0) continue;
-            uint64_t cand = base + off + i;
-            SmBiosHeader h{};
-            if (!proc.Read(cand, h) || h.length < 4 || h.length > 0x200) continue;
-            // walk the table: each structure = header + formatted area + string set
-            uint64_t p = cand;
-            uint32_t total = 0;
-            bool sawType1 = false;
-            for (int guard = 0; guard < 4096; guard++) {
-                SmBiosHeader th{};
-                if (!proc.Read(p, th) || th.length < 4 || th.length > 0x400) break;
-                if (th.type == 1) sawType1 = true;
-                p += th.length;
-                uint8_t b = 0, b2 = 0;
-                int strBytes = 0;
-                bool terminated = false;
-                while (strBytes < 0x2000) {
-                    if (!proc.Read(p, b)) break;
-                    if (b == 0) {
-                        if (proc.Read(p + 1, b2) && b2 == 0) { p += 2; terminated = true; break; }
+        p++;
+        read++;
+    }
+    return false; // no double-NUL terminator
+}
+
+// Given a candidate address where SMBIOSTableData might start, validate by
+// walking structures. Returns the walked length on success, 0 on failure.
+uint32_t ValidateTableAt(const RemoteProcess& proc, uint64_t tableAddr) {
+    uint64_t p = tableAddr;
+    bool sawType1 = false;
+    uint32_t walked = 0;
+    for (int guard = 0; guard < 256; guard++) {
+        SmBiosHeader h{};
+        if (!WalkOne(proc, p, h)) return 0;
+        if (guard == 0) {
+            if (h.type != 0) return 0;
+            if (h.length < kMinType0Len || h.length > kMaxType0Len) return 0;
+        }
+        if (h.type == 1) sawType1 = true;
+        walked = static_cast<uint32_t>(p - tableAddr);
+        if (walked > kMaxTableLen) return 0;
+        if (h.type == 127) break;
+    }
+    if (!sawType1) return 0;
+    if (walked < 0x60) return 0; // a real table with type0+type1+... is larger
+    return walked;
+}
+
+// Scan one memory range of the target for a valid SMBIOS table. We test
+// candidate *table-data* addresses: either a bare type-0 at the candidate, or
+// RawSMBIOSData framing (length at +4, data at +8). The check is cheap (a
+// handful of ReadProcessMemory calls per candidate), so scanning private
+// regions is feasible even though we read one byte at a time.
+bool ScanRangeForSmbios(const RemoteProcess& proc, uint64_t base, uint64_t size,
+                        SmbiosTable& out) {
+    // Read a chunk; only scan byte offsets within it. A table may straddle a
+    // chunk boundary, so consecutive reads overlap by 16 bytes (enough to see
+    // a RawSMBIOSData header + type-0 start again).
+    constexpr size_t kChunk = 0x10000;
+    constexpr size_t kOverlap = 16;
+    std::vector<uint8_t> buf(kChunk + kOverlap);
+    for (uint64_t off = 0; off < size; off += kChunk) {
+        size_t want = static_cast<size_t>(std::min<uint64_t>(buf.size(), size - off));
+        size_t got = 0;
+        if (!proc.ReadRaw(base + off, buf.data(), want, got) || got < 12) continue;
+
+        for (size_t i = 0; i + 12 <= got; i++) {
+            // (a) RawSMBIOSData framing: DWORD length at +4, type-0 at +8
+            uint32_t len = 0;
+            std::memcpy(&len, buf.data() + i + 4, sizeof(len));
+            if (len > 0x40 && len < kMaxTableLen && i + 12 <= got) {
+                uint8_t t = buf[i + 8], l = buf[i + 9];
+                if (t == 0x00 && l >= kMinType0Len && l <= kMaxType0Len) {
+                    uint64_t tableAddr = base + off + i + 8;
+                    uint32_t walked = ValidateTableAt(proc, tableAddr);
+                    if (walked) {
+                        out.addr = tableAddr;
+                        // use the smaller of declared and walked so we never
+                        // over-run the caller's buffer
+                        out.len = std::min<uint32_t>(walked, len);
+                        return true;
                     }
-                    p++; strBytes++;
                 }
-                if (!terminated) { total = 0; break; }
-                total = static_cast<uint32_t>(p - cand);
-                if (th.type == 127) break;
             }
-            // a real SMBIOS table contains a type 1 (system) entry and is not tiny
-            if (sawType1 && total > 0x40 && total < 0x100000) {
-                tableAddr = cand;
-                tableLen = total;
-                return true;
+            // (b) bare table: type-0 at the candidate
+            if (buf[i] == 0x00 && buf[i + 1] >= kMinType0Len && buf[i + 1] <= kMaxType0Len) {
+                uint64_t tableAddr = base + off + i;
+                uint32_t walked = ValidateTableAt(proc, tableAddr);
+                if (walked) {
+                    out.addr = tableAddr;
+                    out.len = walked;
+                    return true;
+                }
             }
         }
     }
     return false;
 }
 
-// locate SMBIOS raw table in the remote process:
-//   1) every loaded module image
-//   2) private committed regions (SMBIOS buffer usually lives on the heap)
-bool FindSmbiosTable(const RemoteProcess& proc, uint64_t& tableAddr, uint32_t& tableLen) {
-    tableAddr = 0; tableLen = 0;
+// Try modules first (SMBIOS sometimes lives in a module image) then private
+// committed regions (the usual location for GetSystemFirmwareTable buffers).
+bool FindSmbiosTable(const RemoteProcess& proc, SmbiosTable& out) {
+    out.addr = 0;
+    out.len = 0;
 
-    // --- 1) module images
-    std::vector<std::pair<uint64_t, uint64_t>> ranges;
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, proc.Pid());
-    if (snap != INVALID_HANDLE_VALUE) {
-        MODULEENTRY32W me{};
-        me.dwSize = sizeof(me);
-        if (Module32FirstW(snap, &me)) {
-            do {
-                ranges.push_back({ reinterpret_cast<uint64_t>(me.modBaseAddr),
-                                   static_cast<uint64_t>(me.modBaseSize) });
-            } while (Module32NextW(snap, &me));
-        }
-        CloseHandle(snap);
-    }
-    for (auto& r : ranges) {
-        if (ScanRangeForSmbios(proc, r.first, r.second, tableAddr, tableLen)) {
-            Log("SMBIOS: found in module image @0x%llX len=%u", tableAddr, tableLen);
-            return true;
+    // --- modules
+    {
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, proc.Pid());
+        if (snap != INVALID_HANDLE_VALUE) {
+            MODULEENTRY32W me{};
+            me.dwSize = sizeof(me);
+            if (Module32FirstW(snap, &me)) {
+                do {
+                    uint64_t b = reinterpret_cast<uint64_t>(me.modBaseAddr);
+                    uint64_t s = static_cast<uint64_t>(me.modBaseSize);
+                    if (ScanRangeForSmbios(proc, b, s, out)) {
+                        CloseHandle(snap);
+                        Log("SMBIOS: found in module @0x%llX len=%u", out.addr, out.len);
+                        return true;
+                    }
+                } while (Module32NextW(snap, &me));
+            }
+            CloseHandle(snap);
         }
     }
 
-    // --- 2) private regions (heap) — bounded scan
+    // --- private committed regions
     MEMORY_BASIC_INFORMATION mbi{};
     uint64_t addr = 0x10000;
     const uint64_t kMaxAddr = 0x00007FFFFFFEFFFFULL;
     uint64_t scanned = 0;
-    while (addr < kMaxAddr && scanned < (512ULL << 20)) {
-        if (VirtualQueryEx(proc.Handle(), reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) == 0)
-            break;
+    uint64_t regionsSeen = 0;
+    DWORD lastErr = 0;
+    while (addr < kMaxAddr && scanned < (1024ULL << 20)) {
+        SIZE_T q = VirtualQueryEx(proc.Handle(), reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi));
+        if (q == 0) { lastErr = GetLastError(); break; }
+        regionsSeen++;
         uint64_t regionSize = mbi.RegionSize;
         if (regionSize == 0) break;
+        uint64_t baseAddr = reinterpret_cast<uint64_t>(mbi.BaseAddress);
+
+        unsigned prot = mbi.Protect & 0xFF;
         bool usable = (mbi.State == MEM_COMMIT) &&
-                      (mbi.Protect == PAGE_READONLY || mbi.Protect == PAGE_READWRITE ||
-                       mbi.Protect == PAGE_EXECUTE_READ || mbi.Protect == PAGE_EXECUTE_READWRITE ||
-                       mbi.Protect == PAGE_WRITECOPY || mbi.Protect == PAGE_EXECUTE_WRITECOPY);
-        if (usable && regionSize <= (64ULL << 20)) {
+                      (prot == PAGE_READONLY || prot == PAGE_READWRITE ||
+                       prot == PAGE_EXECUTE_READ || prot == PAGE_EXECUTE_READWRITE ||
+                       prot == PAGE_WRITECOPY || prot == PAGE_EXECUTE_WRITECOPY) &&
+                      (mbi.Protect & PAGE_GUARD) == 0;
+        if (usable && regionSize <= (256ULL << 20)) {
             scanned += regionSize;
-            if (ScanRangeForSmbios(proc, reinterpret_cast<uint64_t>(mbi.BaseAddress),
-                                   regionSize, tableAddr, tableLen)) {
-                Log("SMBIOS: found in heap region @0x%llX len=%u (scanned %llu MB)",
-                    tableAddr, tableLen, scanned >> 20);
+            if (ScanRangeForSmbios(proc, baseAddr, regionSize, out)) {
+                Log("SMBIOS: found in region @0x%llX len=%u (scanned %llu MB, %llu regions)",
+                    out.addr, out.len, scanned >> 20, regionsSeen);
                 return true;
             }
         }
-        addr = reinterpret_cast<uint64_t>(mbi.BaseAddress) + regionSize;
+        uint64_t next = baseAddr + regionSize;
+        if (next <= addr) break; // no forward progress
+        addr = next;
     }
-    Log("SMBIOS: scan finished, nothing found (scanned %llu MB, %zu modules)",
-        scanned >> 20, ranges.size());
+    Log("SMBIOS: scan done — %llu regions, %llu MB scanned, lastErr=%lu",
+        regionsSeen, scanned >> 20, lastErr);
     return false;
 }
 
-// patch a string inside SMBIOS table: find old string, replace with new (padded)
-bool PatchSmbiosString(RemoteProcess& proc, uint64_t tableAddr, uint32_t tableLen,
-                       const std::string& oldStr, const std::string& newStr, int& patched) {
-    if (oldStr.empty() || newStr.empty()) return false;
-    std::vector<uint8_t> buf(tableLen);
-    size_t got = 0;
-    if (!proc.ReadRaw(tableAddr, buf.data(), tableLen, got) || got != tableLen) return false;
-    int hits = 0;
-    for (size_t i = 0; i + oldStr.size() <= buf.size(); i++) {
-        if (memcmp(buf.data() + i, oldStr.c_str(), oldStr.size()) == 0) {
-            bool standalone = (i == 0) || (buf[i - 1] == 0);
-            if (!standalone) continue;
+// Which structure type and which offset inside the format area carries a given
+// string-set index. We patch by structure type, not by substring: the caller
+// names what to overwrite (type, format offset, new string).
+struct FieldTarget {
+    uint8_t type;
+    uint8_t formatOffset;  // byte inside the format area holding the string index
+};
+
+// Walk the table and, for each requested (type, offset) field, replace the
+// string it points at with newStr — preserving the original string length.
+// Returns number of strings actually written.
+int PatchFields(const RemoteProcess& proc, const SmbiosTable& table,
+                const std::vector<std::pair<FieldTarget, std::string>>& fields,
+                bool dryRun) {
+    if (!table.addr || !table.len) return 0;
+    std::vector<uint8_t> tableData(table.len);
+    if (!ReadFromTarget(proc, table.addr, tableData.data(), table.len)) return 0;
+
+    int patched = 0;
+    // local cursor into the local copy
+    uint64_t p = 0; // offset from table start
+    for (int guard = 0; guard < 256; guard++) {
+        if (p + 4 > table.len) break;
+        uint8_t type = tableData[p];
+        uint8_t length = tableData[p + 1];
+        if (length < 4 || p + length > table.len) break;
+
+        // collect the string-set of this structure
+        uint64_t fmtStart = p;
+        uint64_t fmtEnd = p + length;
+        if (fmtEnd > table.len) break;
+
+        // find end of string-set (double zero) within the buffer
+        uint64_t setStart = fmtEnd;
+        uint64_t setEnd = setStart;
+        while (setEnd + 1 < table.len) {
+            if (tableData[setEnd] == 0 && tableData[setEnd + 1] == 0) {
+                setEnd += 2;
+                break;
+            }
+            setEnd++;
+        }
+        // setEnd now points just past the double zero
+        // string k (1-based) starts at setStart + (byte offset within set)
+        // scan for our fields on this structure
+        for (auto& [field, newStr] : fields) {
+            if (field.type != type) continue;
+            uint64_t fieldOff = fmtStart + field.formatOffset;
+            if (fieldOff + 1 > fmtEnd) continue;
+            uint8_t idx = tableData[fieldOff];
+            if (idx == 0) continue; // field has no string
+            // locate string idx in set
+            uint64_t s = setStart;
+            uint8_t cur = 1;
+            while (s < setEnd && cur < idx) {
+                while (s < setEnd && tableData[s] != 0) s++;
+                s++; // skip the NUL
+                cur++;
+            }
+            if (s >= setEnd) continue; // idx out of range
+            uint64_t strStart = s;
+            uint64_t strLen = 0;
+            while (strStart + strLen < setEnd && tableData[strStart + strLen] != 0) strLen++;
+            if (strLen == 0) continue;
+
+            // build replacement padded/truncated to exactly strLen bytes + NUL
             std::string rep = newStr;
-            if (rep.size() < oldStr.size()) rep.append(oldStr.size() - rep.size(), ' ');
-            else if (rep.size() > oldStr.size()) rep.resize(oldStr.size());
+            if (rep.size() < strLen) rep.append(strLen - rep.size(), ' ');
+            else if (rep.size() > strLen) rep.resize(strLen);
+            std::string current(reinterpret_cast<const char*>(&tableData[strStart]), strLen);
             std::vector<uint8_t> patch(rep.begin(), rep.end());
             patch.push_back(0);
-            size_t w = 0;
-            if (proc.WriteRaw(tableAddr + i, patch.data(), patch.size(), w) && w == patch.size()) {
-                hits++;
+
+            if (dryRun) {
+                Log("SMBIOS: [dry-run] type=%u off=0x%02X str_idx=%u cur='%s' -> '%s'",
+                    type, field.formatOffset, idx, current.c_str(), rep.c_str());
+                continue;
+            }
+            size_t wrote = 0;
+            if (proc.WriteRaw(table.addr + strStart, patch.data(), patch.size(), wrote) &&
+                wrote == patch.size()) {
+                // keep local copy in sync so later fields see the new bytes
+                memcpy(&tableData[strStart], patch.data(), patch.size());
+                patched++;
+                Log("SMBIOS: type=%u off=0x%02X idx=%u '%s' -> '%s'",
+                    type, field.formatOffset, idx, current.c_str(), rep.c_str());
             }
         }
+
+        p = setEnd;
+        if (type == 127) break;
     }
-    patched += hits;
-    return hits > 0;
+    return patched;
 }
 
 } // namespace
@@ -168,46 +341,50 @@ bool PatchSmbiosString(RemoteProcess& proc, uint64_t tableAddr, uint32_t tableLe
 bool SpoofSmbios(const Config& cfg, RemoteProcess& proc) {
     if (!cfg.smbios) { Log("SMBIOS spoof disabled"); return true; }
 
-    uint64_t tableAddr = 0; uint32_t tableLen = 0;
-    if (!FindSmbiosTable(proc, tableAddr, tableLen)) {
+    SmbiosTable table{};
+    if (!FindSmbiosTable(proc, table)) {
         LogWarn("SMBIOS: table not found in target (scan failed)");
         return false;
     }
-    Log("SMBIOS: table @0x%llX len=%u", tableAddr, tableLen);
+    Log("SMBIOS: table @0x%llX len=%u", table.addr, table.len);
 
-    if (cfg.dryRun) {
-        // read the table and report which of our target strings are present
-        std::vector<uint8_t> buf(tableLen);
-        size_t got = 0;
-        if (!proc.ReadRaw(tableAddr, buf.data(), tableLen, got) || got != tableLen) {
-            LogWarn("SMBIOS: [dry-run] table read failed");
-            return false;
-        }
-        struct { const char* label; const char* needle; } probes[] = {
-            { "manufacturer 'INTEL'", "INTEL" },
-            { "placeholder 'To Be Filled By O.E.M.'", "To Be Filled By O.E.M." },
-        };
-        int hits = 0;
-        for (auto& p : probes) {
-            size_t n = strlen(p.needle);
-            int c = 0;
-            for (size_t i = 0; i + n <= buf.size(); i++) {
-                if (memcmp(buf.data() + i, p.needle, n) == 0 && (i == 0 || buf[i - 1] == 0)) c++;
-            }
-            Log("SMBIOS: [dry-run] %s -> %d match(es)", p.label, c);
-            hits += c;
-        }
-        Log("SMBIOS: [dry-run] patchable strings found: %d", hits);
-        return hits > 0;
+    // Fields we rewrite. Only those whose config value is non-empty.
+    // Note: type 0 (BIOS), type 1 (System), type 2 (Baseboard).
+    using FT = FieldTarget;
+    std::vector<std::pair<FT, std::string>> fields;
+    if (!cfg.smbiosManufacturer.empty()) {
+        fields.push_back({{0, 0x04}, cfg.smbiosManufacturer});
+        fields.push_back({{1, 0x04}, cfg.smbiosManufacturer});
+    }
+    if (!cfg.smbiosSerial.empty()) {
+        fields.push_back({{1, 0x07}, cfg.smbiosSerial});
+    }
+    if (!cfg.smbiosAsset.empty()) {
+        fields.push_back({{2, 0x08}, cfg.smbiosAsset});
+    }
+    if (!cfg.smbiosBoardSerial.empty()) {
+        fields.push_back({{2, 0x07}, cfg.smbiosBoardSerial});
+    }
+    // product name -> type 1 offset 0x05, version -> type 1 offset 0x06
+    if (!cfg.smbiosProductName.empty()) {
+        fields.push_back({{1, 0x05}, cfg.smbiosProductName});
+    }
+    if (!cfg.smbiosVersion.empty()) {
+        fields.push_back({{1, 0x06}, cfg.smbiosVersion});
     }
 
-    int patched = 0;
-    PatchSmbiosString(proc, tableAddr, tableLen, "INTEL", cfg.smbiosManufacturer, patched);
-    PatchSmbiosString(proc, tableAddr, tableLen, "To Be Filled By O.E.M.", cfg.smbiosSerial, patched);
-    PatchSmbiosString(proc, tableAddr, tableLen, "To Be Filled By O.E.M.", cfg.smbiosAsset, patched);
-    PatchSmbiosString(proc, tableAddr, tableLen, "To Be Filled By O.E.M.", cfg.smbiosBoardSerial, patched);
+    if (fields.empty()) {
+        LogWarn("SMBIOS: no replacement fields configured");
+        return false;
+    }
 
-    Log("SMBIOS: patched %d strings", patched);
+    if (cfg.dryRun) {
+        PatchFields(proc, table, fields, true);
+        return true;
+    }
+
+    int patched = PatchFields(proc, table, fields, false);
+    Log("SMBIOS: patched %d string(s)", patched);
     return patched > 0;
 }
 

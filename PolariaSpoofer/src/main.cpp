@@ -63,6 +63,32 @@ int main(int argc, char** argv) {
     if (doProbe) {
         ProbeResult pr;
         if (!RunProbe(pr)) { LogErr("probe failed"); return 1; }
+        // If the target is already running and validate info is configured,
+        // measure stage2 SizeOfImage so the config carries a live value.
+        if (!pr.targetImageSize) {
+            RemoteProcess live;
+            if (live.OpenByName("sarurn.exe")) {
+                uint64_t base = 0, size = 0;
+                // Try registered modules first; then scan for manual PE
+                const char* names[] = { "stage2.dll", "stage2.bin", "gffa.exe", "gffa.dll" };
+                for (const char* nm : names) {
+                    if (live.ModuleBase(nm, base, size)) {
+                        pr.targetImageSize = size;
+                        Log("probe: live stage2 module %s @0x%llX size=0x%llX",
+                            nm, base, size);
+                        break;
+                    }
+                }
+                if (!pr.targetImageSize) {
+                    uint64_t peBase = 0, peSize = 0;
+                    if (FindManualPe(live, 0, peBase, peSize)) {
+                        pr.targetImageSize = peSize;
+                        Log("probe: live manual PE @0x%llX SizeOfImage=0x%llX",
+                            peBase, peSize);
+                    }
+                }
+            }
+        }
         Config cfg;
         cfg.processName = "sarurn.exe";
         cfg.smbiosManufacturer = pr.smbiosManufacturer;
@@ -104,7 +130,11 @@ int main(int argc, char** argv) {
     Log("target: pid=%u", proc.Pid());
 
     // validate build identity if configured
-    if (cfg.targetImageSize || cfg.gffaImageSize) {
+    if (cfg.gffaRenderTextRva && !cfg.targetImageSize) {
+        LogWarn("config: gffa_render_text_rva is set but target_image_size is 0 — "
+                "the RenderText check needs a known stage2 image size; skipping");
+    }
+    if (cfg.targetImageSize) {
         if (!ValidateTarget(cfg, proc)) {
             LogErr("build validation FAILED — config does not match target build");
             return 2;

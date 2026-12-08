@@ -1,0 +1,10 @@
+[14:58:38.043] [i] probe: measuring local hardware...
+[14:58:38.043] [i] probe: SMBIOS mfr='American Megatrends Inc.' product='4.6.5' serial='' asset='' board=''
+[14:58:38.047] [i] probe: disk \\.\PhysicalDrive0 model='Apacer AS350 512GB' serial='2024082601010236' (identify=0 props=1)
+[14:58:38.048] [i] probe: disk \\.\PhysicalDrive1 model='TOSHIBA DT01ACA050' serial='13ELPGBFS' (identify=0 props=1)
+[14:58:38.055] [i] probe: mac 00:E0:4B:78:09:AC if=25
+[14:58:38.055] [i] probe: mac A6:AD:A3:2C:15:D3 if=5
+[14:58:38.055] [i] probe: mac 00:15:5D:A9:48:E9 if=45
+[14:58:38.056] [i] probe: saved to A:\revers\PolariaSpoofer\my.cfg
+
+[+] Probe saved to A:\revers\PolariaSpoofer\my.cfg — edit spoof values, then run with --config

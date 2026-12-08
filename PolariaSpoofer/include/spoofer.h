@@ -103,7 +103,7 @@ public:
     }
 
     bool ReadRaw(uint64_t addr, void* buf, size_t len, size_t& got) const;
-    bool WriteRaw(uint64_t addr, const void* buf, size_t len, size_t& wrote);
+    bool WriteRaw(uint64_t addr, const void* buf, size_t len, size_t& wrote) const;
 
     // module lookup
     bool ModuleBase(const std::string& name, uint64_t& base, uint64_t& size) const;
@@ -149,6 +149,13 @@ bool SpoofTpm(const Config& cfg, const RemoteProcess& proc);
 
 // validate that target module identity matches config expectations
 bool ValidateTarget(const Config& cfg, const RemoteProcess& proc);
+
+// Find a manually-mapped PE (virtualized image) in the target whose
+// OptionalHeader.SizeOfImage equals expectedSize. When expectedSize == 0, the
+// first plausible manual PE in private memory is returned. Used both by probe
+// and by build validation.
+bool FindManualPe(const RemoteProcess& proc, uint64_t expectedSize,
+                  uint64_t& peBase, uint64_t& peImageSize);
 
 // Writes HookConfig to %TEMP%\polariahook.cfg (read by PolariaHook.dll on attach).
 bool WriteHookConfig(const Config& cfg);

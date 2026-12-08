@@ -3,6 +3,9 @@
 #include <windows.h>
 #include <tlhelp32.h>
 #include <string>
+#include <vector>
+#include <algorithm>
+#include <cstring>
 
 namespace polaria {
 
@@ -57,7 +60,7 @@ bool RemoteProcess::ReadRaw(uint64_t addr, void* buf, size_t len, size_t& got) c
     return got == len;
 }
 
-bool RemoteProcess::WriteRaw(uint64_t addr, const void* buf, size_t len, size_t& wrote) {
+bool RemoteProcess::WriteRaw(uint64_t addr, const void* buf, size_t len, size_t& wrote) const {
     wrote = 0;
     if (!h_ || !buf || !len) return false;
     SIZE_T n = 0;
@@ -182,34 +185,125 @@ bool RemoteProcess::EjectDll() const {
 
 // ---- build validation ------------------------------------------------------
 // Verifies that the target process matches the build the config was made for.
-// Saturn stage2: SizeOfImage 0x2B71000 (loader-direct.log line 4).
-// Saturn GFFA:   SizeOfImage 0x5E1A000 (Hooks.cs WatchLoop).
-// All values are read from the live process, never hardcoded as truth.
+//
+// Saturn stage2 is mapped manually (VirtualAlloc + run DllMain / entry) and is
+// NOT registered as a module, so CreateToolhelp32Snapshot cannot see it. We
+// locate it structurally:
+//   1) Search modules again first (in case the loader used LoadLibrary).
+//   2) Scan private committed regions for a PE header whose OptionalHeader
+//      SizeOfImage == target_image_size (0x2B71000 for the SaturnFree build).
+// If we find such a region, validate gffa_render_text_rva by reading the
+// prologue 4C 89 4C and only then declare OK.
+//
+// The values come from SaturnFree loader-direct.log / Hooks.cs; the code
+// reads them from the live process, never trusts them blindly.
+
+bool FindManualPe(const RemoteProcess& proc, uint64_t expectedImageSize,
+                  uint64_t& peBase, uint64_t& peImageSize) {
+    peBase = 0;
+    peImageSize = 0;
+    MEMORY_BASIC_INFORMATION mbi{};
+    uint64_t addr = 0x10000;
+    const uint64_t kMaxAddr = 0x00007FFFFFFEFFFFULL;
+
+    while (addr < kMaxAddr) {
+        SIZE_T q = VirtualQueryEx(proc.Handle(), reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi));
+        if (q == 0) break;
+        uint64_t base = reinterpret_cast<uint64_t>(mbi.BaseAddress);
+        uint64_t regionSize = mbi.RegionSize;
+        uint64_t next = base + regionSize;
+        if (next <= addr) break;
+
+        bool committed = (mbi.State == MEM_COMMIT);
+        bool privateMem = (mbi.Type == MEM_PRIVATE);
+        bool readable = (mbi.Protect & (PAGE_READONLY | PAGE_READWRITE |
+                                        PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
+                                        PAGE_EXECUTE_WRITECOPY)) != 0;
+        if (!committed || !privateMem || !readable || (mbi.Protect & PAGE_GUARD) ||
+            regionSize < 0x100) {
+            addr = next;
+            continue;
+        }
+
+        // A manually mapped PE usually starts at the region start.
+        uint8_t mz[2]{};
+        size_t got = 0;
+        if (!(proc.ReadRaw(base, mz, 2, got) && got == 2 && mz[0] == 'M' && mz[1] == 'Z')) {
+            addr = next;
+            continue;
+        }
+        DWORD e_lfanew = 0;
+        if (!(proc.ReadRaw(base + 0x3C, &e_lfanew, sizeof(e_lfanew), got) &&
+              got == sizeof(e_lfanew) && e_lfanew < 0x1000)) {
+            addr = next;
+            continue;
+        }
+        uint8_t sig[4]{};
+        if (!(proc.ReadRaw(base + e_lfanew, sig, 4, got) && got == 4 &&
+              sig[0] == 'P' && sig[1] == 'E' && sig[2] == 0 && sig[3] == 0)) {
+            addr = next;
+            continue;
+        }
+        uint8_t opt[96]{};
+        if (!(proc.ReadRaw(base + e_lfanew + 24, opt, sizeof(opt), got) && got == sizeof(opt))) {
+            addr = next;
+            continue;
+        }
+        uint16_t magic = static_cast<uint16_t>(opt[0] | (opt[1] << 8));
+        if (magic != 0x20B) { // only PE32+ (map layout differs for PE32)
+            addr = next;
+            continue;
+        }
+        uint32_t sz = 0;
+        memcpy(&sz, opt + 0x38, 4); // SizeOfImage
+        if (sz < 0x1000) {
+            addr = next;
+            continue;
+        }
+        if (expectedImageSize == 0 || sz == expectedImageSize) {
+            peBase = base;
+            peImageSize = sz;
+            return true;
+        }
+        addr = next;
+    }
+    return false;
+}
 
 bool ValidateTarget(const Config& cfg, const RemoteProcess& proc) {
     bool ok = true;
 
     if (cfg.targetImageSize) {
+        // 1) registered module with the expected base name / image size
         uint64_t base = 0, size = 0;
-        // Saturn stage2 is mapped manually (VirtualAlloc), not a real module —
-        // look for the GFFA module instead (it IS a loaded module).
-        if (proc.ModuleBase("gffa.exe", base, size) ||
+        if (proc.ModuleBase("stage2.dll", base, size) ||
+            proc.ModuleBase("stage2.bin", base, size) ||
+            proc.ModuleBase("gffa.exe", base, size) ||
             proc.ModuleBase("gffa.dll", base, size)) {
-            Log("validate: gffa module @0x%llX size=0x%llX (expect 0x%llX)",
-                base, size, cfg.gffaImageSize);
-            if (cfg.gffaImageSize && size != cfg.gffaImageSize) {
-                LogErr("validate: GFFA SizeOfImage mismatch — different build!");
+            Log("validate: stage2 module @0x%llX size=0x%llX (expect 0x%llX)",
+                base, size, cfg.targetImageSize);
+            if (size != cfg.targetImageSize) {
+                LogErr("validate: stage2 SizeOfImage mismatch — different build!");
                 ok = false;
             }
         } else {
-            LogWarn("validate: gffa module not found (not loaded yet?)");
+            // 2) manual mapping — scan private regions for a PE with matching SizeOfImage
+            Log("validate: stage2 not a module, scanning for manual-mapped PE with SizeOfImage=0x%llX",
+                cfg.targetImageSize);
+            uint64_t peBase = 0, peSize = 0;
+            if (FindManualPe(proc, cfg.targetImageSize, peBase, peSize)) {
+                Log("validate: manual PE @0x%llX SizeOfImage=0x%llX — matches",
+                    peBase, peSize);
+                base = peBase;
+                size = peSize;
+            } else {
+                LogWarn("validate: stage2 not found by SizeOfImage — cannot confirm build identity");
+                return false;   // treat as validation failure (build mismatch/unmapped)
+            }
         }
-    }
 
-    if (cfg.gffaRenderTextRva) {
-        uint64_t base = 0, size = 0;
-        if (proc.ModuleBase("gffa.exe", base, size) ||
-            proc.ModuleBase("gffa.dll", base, size)) {
+        // 3) optional gffa rendertext prologue check
+        if (cfg.gffaRenderTextRva) {
             uint64_t fnAddr = base + cfg.gffaRenderTextRva;
             uint8_t prologue[4]{};
             size_t got = 0;
@@ -222,7 +316,7 @@ bool ValidateTarget(const Config& cfg, const RemoteProcess& proc) {
                     ok = false;
                 }
             } else {
-                LogWarn("validate: cannot read RenderText prologue");
+                LogWarn("validate: cannot read RenderText prologue at 0x%llX", fnAddr);
             }
         }
     }

@@ -14,8 +14,13 @@ if errorlevel 1 (
 set "ROOT=%~dp0"
 set "ROOT=%ROOT:~0,-1%"
 
+rem Clean stale objects so header changes (hookdll.h) are always picked up.
+if exist "%ROOT%\obj" del /q "%ROOT%\obj\*.obj" >nul 2>&1
+if not exist "%ROOT%\obj" mkdir "%ROOT%\obj"
+if not exist "%ROOT%\bin" mkdir "%ROOT%\bin"
+
 echo [i] Building EXE...
-cl /nologo /std:c++20 /EHsc /O2 /W3 /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /MD ^
+cl /nologo /std:c++20 /EHsc /O2 /W3 /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /MD /D_CRT_SECURE_NO_WARNINGS ^
   /I "%ROOT%\include" ^
   /Fe:"%ROOT%\bin\PolariaSpoofer.exe" ^
   /Fo:"%ROOT%\obj\\" ^
@@ -39,7 +44,7 @@ if errorlevel 1 (
 echo [+] EXE BUILD OK
 
 echo [i] Building hook DLL...
-cl /nologo /std:c++20 /EHsc /O2 /W3 /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /MD ^
+cl /nologo /std:c++20 /EHsc /O2 /W3 /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /MD /D_CRT_SECURE_NO_WARNINGS ^
   /I "%ROOT%\include" ^
   /LD ^
   /Fe:"%ROOT%\bin\PolariaHook.dll" ^

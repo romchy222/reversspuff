@@ -68,13 +68,19 @@ bool ProbeSmbios(ProbeResult& out) {
             out.smbiosVersion = strAt(p[0x06]);
             out.smbiosSerial = strAt(p[0x07]);
         } else if (type == 1 && length >= 0x19) {
+            // SMBIOS 2.1+ System Information:
+            //   0x04 Manufacturer, 0x05 Product Name, 0x06 Version, 0x07 Serial
+            //   0x19 SKU Number, 0x1A Family (strings; no Asset Tag in type 1)
             out.smbiosManufacturer = strAt(p[0x04]);
             out.smbiosProductName = strAt(p[0x05]);
             out.smbiosVersion = strAt(p[0x06]);
             out.smbiosSerial = strAt(p[0x07]);
-            out.smbiosAsset = strAt(p[0x18]);
-        } else if (type == 2 && length >= 0x08) {
+        } else if (type == 2 && length >= 0x09) {
+            // SMBIOS 2.0+ Baseboard:
+            //   0x04 Manufacturer, 0x05 Product, 0x06 Version,
+            //   0x07 Serial Number, 0x08 Asset Tag
             out.smbiosBoardSerial = strAt(p[0x07]);
+            out.smbiosAsset = strAt(p[0x08]);
         }
         p = s;
         if (type == 127) break;
